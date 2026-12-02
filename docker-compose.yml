@@ -1,0 +1,8 @@
+services:
+  igmp-lab:
+    build: .
+    image: igmpv2-leave-lab:latest
+    container_name: igmpv2-leave-lab
+    ports:
+      - "8000:8000"
+    restart: unless-stopped

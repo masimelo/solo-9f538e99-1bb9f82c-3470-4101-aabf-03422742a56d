@@ -1,0 +1,263 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>IGMPv2 退组演练</title>
+<style>
+  :root {
+    --bg: #0f172a; --panel: #1e293b; --panel2: #273449; --line: #334155;
+    --text: #e2e8f0; --muted: #94a3b8;
+    --green: #22c55e; --amber: #f59e0b; --red: #ef4444; --blue: #3b82f6;
+    --purple: #a855f7; --cyan: #06b6d4; --orange: #f97316;
+  }
+  * { box-sizing: border-box; }
+  body { margin:0; background:var(--bg); color:var(--text);
+         font:14px/1.6 -apple-system,"PingFang SC","Microsoft YaHei",sans-serif; }
+  header { padding:18px 24px; background:var(--panel); border-bottom:1px solid var(--line);
+           display:flex; align-items:center; gap:18px; flex-wrap:wrap; }
+  header h1 { font-size:20px; margin:0; }
+  .beat-badge { background:var(--panel2); border:1px solid var(--line); border-radius:8px;
+                padding:6px 14px; font-weight:700; }
+  main { padding:20px 24px; max-width:1280px; margin:0 auto; display:grid; gap:18px; }
+  .card { background:var(--panel); border:1px solid var(--line); border-radius:12px;
+          padding:16px 18px; }
+  .card h2 { margin:0 0 12px; font-size:16px; }
+  .grid2 { display:grid; grid-template-columns:1fr 1fr; gap:18px; }
+  @media (max-width:960px){ .grid2{grid-template-columns:1fr;} }
+  button { cursor:pointer; border:1px solid var(--line); background:var(--panel2);
+           color:var(--text); border-radius:8px; padding:6px 12px; font-size:13px; }
+  button:hover { border-color:var(--cyan); }
+  button.primary { background:var(--blue); border-color:var(--blue); font-weight:700;
+                   padding:8px 22px; }
+  button.danger { background:#7f1d1d; border-color:#991b1b; }
+  button:disabled { opacity:.45; cursor:not-allowed; }
+  select { background:var(--panel2); color:var(--text); border:1px solid var(--line);
+           border-radius:8px; padding:6px 8px; }
+  table { border-collapse:collapse; width:100%; font-size:13px; }
+  th,td { border:1px solid var(--line); padding:6px 10px; text-align:center; }
+  th { background:var(--panel2); font-weight:600; }
+  td.left,th.left { text-align:left; }
+  .decoder { border:1px solid var(--line); border-radius:10px; padding:12px; margin-bottom:10px;
+             background:var(--panel2); }
+  .decoder h3 { margin:0 0 8px; font-size:14px; }
+  .sub-row { display:flex; align-items:center; gap:8px; padding:4px 0; flex-wrap:wrap; }
+  .badge { display:inline-block; border-radius:999px; padding:2px 10px; font-size:12px;
+           font-weight:700; white-space:nowrap; }
+  .b-on   { background:rgba(34,197,94,.18); color:var(--green); border:1px solid var(--green); }
+  .b-pending { background:rgba(245,158,11,.18); color:var(--amber); border:1px solid var(--amber); }
+  .b-off  { background:rgba(148,163,184,.15); color:var(--muted); border:1px solid var(--muted); }
+  .dot { display:inline-block; width:12px; height:12px; border-radius:50%; background:var(--green); }
+  .dot.no { background:var(--line); }
+  .log { max-height:340px; overflow:auto; font-size:13px; }
+  .log-row { display:flex; gap:10px; padding:5px 8px; border-bottom:1px solid var(--line); }
+  .log-row:hover { background:var(--panel2); }
+  .log-beat { color:var(--muted); min-width:52px; font-variant-numeric:tabular-nums; }
+  .tag { min-width:64px; text-align:center; border-radius:6px; padding:0 8px; font-weight:700;
+         font-size:12px; height:fit-content; white-space:nowrap; }
+  .t-join{background:rgba(59,130,246,.25);color:#93c5fd;}
+  .t-leave{background:rgba(249,115,22,.25);color:#fdba74;}
+  .t-query{background:rgba(168,85,247,.25);color:#d8b4fe;}
+  .t-report{background:rgba(6,182,212,.25);color:#67e8f9;}
+  .t-fwd-on{background:rgba(34,197,94,.25);color:#86efac;}
+  .t-fwd-off{background:rgba(239,68,68,.25);color:#fca5a5;}
+  .t-info{background:rgba(148,163,184,.2);color:var(--muted);}
+  .muted { color:var(--muted); }
+  .rules li { margin-bottom:4px; }
+  .toolbar { display:flex; gap:10px; align-items:center; flex-wrap:wrap; }
+  .queued { font-size:12px; color:var(--amber); }
+  code { background:var(--panel2); padding:1px 6px; border-radius:6px; }
+  .pkt-wrap { max-height:420px; overflow:auto; }
+</style>
+</head>
+<body>
+<header>
+  <h1>📡 IGMPv2 退组演练（双端口 / 三路视频组播）</h1>
+  <span class="beat-badge">当前拍：<span id="beat">0</span></span>
+  <div class="toolbar">
+    <button class="primary" onclick="act('tick')">▶ 推进一拍</button>
+    <button class="danger" onclick="act('reset')">↺ 复位场景</button>
+  </div>
+  <span class="queued" id="queued"></span>
+</header>
+
+<main>
+  <section class="card">
+    <h2>演练规则</h2>
+    <ul class="rules muted">
+      <li>每个端口每拍<strong>最多发一次查询</strong>：可查单组（组成员查询）或所有组（通用查询）；同拍同端口多组退组自动合并为一次通用查询。</li>
+      <li>解码器的入组/退组操作在下一拍生效；退组后交换机先发成员查询，<strong>等待应答期间照常转发</strong>。</li>
+      <li>查询窗口固定 <strong>3 拍</strong>：窗口结束仍无本端口本组的成员报告才停发，即空组最迟在退组后<strong>第三拍</strong>停发。</li>
+      <li>解码器在下一拍按当前订阅应答查询；同一端口同一组仅编号最小的解码器发报告（IGMPv2 报告抑制）。</li>
+      <li>窗口内重新入组：成员报告立即恢复转发，流量不中断。</li>
+      <li>每路视频流每拍向仍在转发的端口下发一个本地 UDP 探测包，见下方实收探测包表。</li>
+    </ul>
+  </section>
+
+  <div class="grid2">
+    <section class="card">
+      <h2>解码器操作（入组 / 退组）</h2>
+      <div id="decoders"></div>
+    </section>
+    <section class="card">
+      <h2>手工查询（每端口每拍限一次）</h2>
+      <div id="queries-panel"></div>
+      <h2 style="margin-top:16px">本拍已发查询</h2>
+      <table id="query-table"><thead>
+        <tr><th>拍</th><th>端口</th><th>查询范围</th><th>触发原因</th><th>窗口截止拍</th></tr>
+      </thead><tbody></tbody></table>
+    </section>
+  </div>
+
+  <section class="card">
+    <h2>端口转发状态矩阵</h2>
+    <table id="matrix"><thead></thead><tbody></tbody></table>
+  </section>
+
+  <section class="card">
+    <h2>各端口实收本地 UDP 探测包（● = 本拍收到）</h2>
+    <div class="toolbar" style="margin-bottom:10px">
+      <label class="muted"><input type="checkbox" id="show-all-pkts" onchange="render()"> 显示全部拍</label>
+      <span class="muted">每路流每拍最多一个探测包；停发后对应格变空。</span>
+    </div>
+    <div class="pkt-wrap"><table id="packets"><thead></thead><tbody></tbody></table></div>
+  </section>
+
+  <section class="card">
+    <h2>协议事件日志（查询 / 成员报告 / 退组 / 转发变化）</h2>
+    <div class="log" id="log"></div>
+  </section>
+</main>
+
+<script>
+const GROUP_IDS = {{ snap.groups | map(attribute='id') | list | tojson }};
+let snap = {{ snap | tojson }};
+const KIND_LABEL = {join:'入组', leave:'退组', query:'查询', report:'成员报告',
+                    'fwd-on':'开始转发', 'fwd-off':'停止转发', info:'提示'};
+
+async function act(path, body) {
+  const resp = await fetch('/api/' + path, {
+    method:'POST', headers:{'Content-Type':'application/json'},
+    body: body ? JSON.stringify(body) : '{}'
+  });
+  const data = await resp.json();
+  if (!data.ok) { alert(data.error); return; }
+  snap = data.snap;
+  render();
+}
+
+function render() {
+  document.getElementById('beat').textContent = snap.beat;
+  document.getElementById('queued').textContent = snap.queued_ops.length
+    ? '已排队 ' + snap.queued_ops.length + ' 个操作，将在下一拍生效' : '';
+  renderDecoders();
+  renderQueryPanel();
+  renderQueryTable();
+  renderMatrix();
+  renderPackets();
+  renderLog();
+}
+
+function renderDecoders() {
+  const el = document.getElementById('decoders');
+  el.innerHTML = '';
+  for (const d of snap.decoders) {
+    const box = document.createElement('div');
+    box.className = 'decoder';
+    let rows = GROUP_IDS.map(g => {
+      const inGroup = d.subs.includes(g);
+      return `<div class="sub-row">
+        <span style="min-width:42px;font-weight:700">${g}</span>
+        <span class="badge ${inGroup ? 'b-on' : 'b-off'}">${inGroup ? '已订阅' : '未订阅'}</span>
+        <button ${inGroup ? 'disabled' : ''} onclick="act('join',{decoder:'${d.id}',group:'${g}'})">入组</button>
+        <button ${inGroup ? '' : 'disabled'} onclick="act('leave',{decoder:'${d.id}',group:'${g}'})">退组</button>
+      </div>`;
+    }).join('');
+    box.innerHTML = `<h3>解码器 ${d.id} <span class="muted">（挂在 ${d.port}）</span></h3>${rows}`;
+    el.appendChild(box);
+  }
+}
+
+function renderQueryPanel() {
+  const el = document.getElementById('queries-panel');
+  el.innerHTML = '';
+  for (const p of snap.ports) {
+    const opts = GROUP_IDS.map(g => `<option value="${g}">单组：${g}</option>`).join('')
+               + `<option value="*">所有组（通用查询）</option>`;
+    const box = document.createElement('div');
+    box.className = 'decoder';
+    box.innerHTML = `<h3>${p.name}（${p.id}）</h3>
+      <div class="sub-row">
+        <select id="scope-${p.id}">${opts}</select>
+        <button onclick="act('query',{port:'${p.id}',scope:document.getElementById('scope-${p.id}').value})">
+          发起查询（下一拍发出）
+        </button>
+      </div>
+      <div class="muted" style="font-size:12px">若该拍已有退组触发的查询，本操作会被合并/抑制，配额不重复占用。</div>`;
+    el.appendChild(box);
+  }
+}
+
+function renderQueryTable() {
+  const tb = document.querySelector('#query-table tbody');
+  if (!snap.queries.length) { tb.innerHTML = '<tr><td colspan="5" class="muted">暂无查询</td></tr>'; return; }
+  tb.innerHTML = snap.queries.slice().reverse().map(q => `<tr>
+    <td>${q.beat}</td><td>${q.port}</td>
+    <td>${q.scope === 'ALL' ? '所有组' : q.scope}</td>
+    <td>${q.reason === 'leave' ? '退组触发' : '手工发起'}</td>
+    <td>${q.deadline}</td></tr>`).join('');
+}
+
+function renderMatrix() {
+  const t = document.getElementById('matrix');
+  t.querySelector('thead').innerHTML = '<tr><th class="left">端口</th>'
+    + GROUP_IDS.map(g => `<th>${g}</th>`).join('') + '</tr>';
+  const tb = t.querySelector('tbody');
+  tb.innerHTML = snap.ports.map(p => {
+    const cells = GROUP_IDS.map(g => {
+      const cell = snap.matrix[p.id][g];
+      const members = snap.membership[p.id][g];
+      const label = cell.state === 'on' ? '转发中' : cell.state === 'pending'
+        ? `等待应答（截止第 ${cell.deadline} 拍）` : '已停发';
+      return `<td><span class="badge b-${cell.state}">${label}</span>
+        <div class="muted" style="font-size:12px;margin-top:4px">
+          成员：${members.length ? members.join('、') : '无'}</div></td>`;
+    }).join('');
+    return `<tr><td class="left"><strong>${p.id}</strong> <span class="muted">${p.name}</span></td>${cells}</tr>`;
+  }).join('');
+}
+
+function renderPackets() {
+  const t = document.getElementById('packets');
+  const cols = [];
+  for (const p of snap.ports) for (const g of GROUP_IDS) cols.push({p:p.id, g});
+  t.querySelector('thead').innerHTML = '<tr><th>拍</th>'
+    + cols.map(c => `<th>${c.p}-${c.g}</th>`).join('') + '</tr>';
+  const got = new Set(snap.packets.map(pk => pk.beat + '|' + pk.port + '|' + pk.group));
+  let beats = [];
+  for (let b = snap.beat; b >= 1; b--) beats.push(b);
+  if (!document.getElementById('show-all-pkts').checked) beats = beats.slice(0, 20);
+  const tb = t.querySelector('tbody');
+  if (!beats.length) { tb.innerHTML = '<tr><td colspan="7" class="muted">尚未推进，点击「推进一拍」开始收包</td></tr>'; return; }
+  tb.innerHTML = beats.map(b => '<tr><td>' + b + '</td>'
+    + cols.map(c => `<td><span class="dot ${got.has(b+'|'+c.p+'|'+c.g) ? '' : 'no'}"></span></td>`).join('')
+    + '</tr>').join('');
+}
+
+function renderLog() {
+  const el = document.getElementById('log');
+  if (!snap.events.length) { el.innerHTML = '<div class="muted">暂无事件</div>'; return; }
+  el.innerHTML = snap.events.slice().reverse().map(e => {
+    const where = [e.port !== '-' ? e.port : null, e.group].filter(Boolean).join(' / ');
+    return `<div class="log-row">
+      <span class="log-beat">第${e.beat}拍</span>
+      <span class="tag t-${e.kind}">${KIND_LABEL[e.kind] || e.kind}</span>
+      <span><strong>${e.actor}</strong>${where ? ' <span class="muted">['+where+']</span>' : ''}：${e.text}</span>
+    </div>`;
+  }).join('');
+}
+
+render();
+</script>
+</body>
+</html>
