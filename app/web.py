@@ -16,6 +16,35 @@ def index():
                            groups=GROUPS, ports=PORTS, all_groups=ALL_GROUPS)
 
 
+@app.get("/api/packets")
+def api_packets():
+    """按拍区间查看某端口-组的探测包收/未收记录，供网页排查断流。"""
+    def as_int(name, default=None):
+        raw = request.args.get(name)
+        if raw is None or raw == "":
+            return default
+        return int(raw)
+
+    result = engine.packets_range(
+        request.args.get("port"),
+        request.args.get("group"),
+        as_int("from"),
+        as_int("to"),
+        as_int("round"),
+    )
+    return jsonify(ok=True, **result)
+
+
+@app.errorhandler(ValueError)
+def handle_value_error(err):
+    return jsonify(ok=False, error=str(err)), 400
+
+
+@app.errorhandler(KeyError)
+def handle_key_error(err):
+    return jsonify(ok=False, error=f"缺少参数 {err}"), 400
+
+
 @app.post("/api/join")
 def api_join():
     data = request.get_json(force=True)
@@ -47,11 +76,6 @@ def api_tick():
 def api_reset():
     engine.reset()
     return jsonify(ok=True, snap=engine.snapshot())
-
-
-@app.errorhandler(ValueError)
-def handle_value_error(err):
-    return jsonify(ok=False, error=str(err)), 400
 
 
 if __name__ == "__main__":

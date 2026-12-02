@@ -53,6 +53,12 @@ DECODERS = [
 # 第 T+2 拍结束时若无报告则停发，即“最迟退组后第三拍停发”。
 LEAVE_WINDOW_BEATS = 3
 
+# 首页 / 日常操作默认只下发最近这么多拍的逐包探测记录；更早的历史用区间查询。
+PACKET_SNAPSHOT_BEATS = 20
+
+# 区间查询中“尚未推进”最多展示当前拍之后的这么多拍，防止超大止拍回传巨量拍号。
+PENDING_FUTURE_BEATS = 1000
+
 ALL_GROUPS = "*"  # General Query 的目标组占位符
 
 
@@ -70,7 +76,7 @@ class Event:
 
 @dataclass
 class Packet:
-    """交换机向某个本地端口实际转发的 UDP 探测包。"""
+    """交换机向某个本地端口实际转发的 UDP 探测包（只读展开视图）。"""
 
     beat: int
     port: str
@@ -98,6 +104,19 @@ class PendingState:
 
 
 @dataclass
+class PacketRun:
+    """某一路（端口-组）连续收到探测包的拍区间 [start, end]（闭区间）。
+
+    `end` 为 None 表示当前仍在转发。引擎每拍实际生成探测包时只在“开始/停止”
+    两个时刻各记一次，不逐拍展开，因此记录量只随各路收包状态的变化增长，
+    与演练总拍数无关。停发与恢复都不会改写已记录的历史区间。
+    """
+
+    start: int
+    end: Optional[int] = None
+
+
+@dataclass
 class Engine:
     """线程安全的单例模拟引擎（Flask 多线程下用锁保护）。"""
 
@@ -109,7 +128,8 @@ class Engine:
     fwd: dict[tuple[str, str], str] = field(default_factory=dict)
     pending: dict[tuple[str, str], PendingState] = field(default_factory=dict)
     events: list[Event] = field(default_factory=list)
-    packets: list[Packet] = field(default_factory=list)
+    # 每路（端口-组）的实收探测包按连续拍区间压缩存储，不逐拍逐包记录。
+    runs: dict[tuple[str, str], list[PacketRun]] = field(default_factory=dict)
     queries_by_beat: dict[int, list[QueryRec]] = field(default_factory=dict)
     op_queue: list[dict] = field(default_factory=list)
     last_reset: int = 0
@@ -131,7 +151,7 @@ class Engine:
         self.fwd = {}
         self.pending = {}
         self.events = []
-        self.packets = []
+        self.runs = {}
         self.queries_by_beat = {}
         self.op_queue = []
         self.last_reset += 1
@@ -285,10 +305,29 @@ class Engine:
                            f"{b} 拍），未收到本端口本组的成员报告，停止转发")
 
         # --- 步骤 5：按当前成员关系转发本拍 UDP 探测包 -------------------
+        # 记录以引擎每拍的实际转发决定为准：只在状态变化时开/关压缩区间，
+        # 区间本身代表其间每一拍都实际生成了一个探测包。
+        self._record_forwarding(b)
+
+    def _record_forwarding(self, beat: int) -> None:
+        """按本拍各端口-组的实际转发决定维护压缩后的收包区间。
+
+        每路只在“开始收包 / 停发”两个时刻各记一次，不逐拍展开；停发与恢复
+        都不改写早先的收包结果，复位后只保留新一轮（runs 清空）。
+        """
         for g in GROUPS:
             for p in PORTS:
-                if self.fwd.get((p["id"], g["id"])) in ("on", "pending"):
-                    self.packets.append(Packet(b, p["id"], g["id"], g["addr"]))
+                key = (p["id"], g["id"])
+                forwarding = self.fwd.get(key) in ("on", "pending")
+                runs = self.runs.setdefault(key, [])
+                last = runs[-1] if runs else None
+                if forwarding and (last is None or last.end is not None):
+                    # 有包可发，且上一段已结束（或从未开始）：开新一段
+                    runs.append(PacketRun(beat, None))
+                elif not forwarding and last is not None and last.end is None:
+                    # 本拍停发：封上当前段；不追加记录，旧包结果保持不变
+                    last.end = beat - 1
+                # 持续无包时无需记录：区间之间的空拍天然代表“未收到”
 
     def _apply_join(self, beat: int, decoder_id: str, group_id: str) -> None:
         d = next(d for d in DECODERS if d["id"] == decoder_id)
@@ -315,7 +354,7 @@ class Engine:
             self.fwd[key] = "on"
             self.pending.pop(key, None)
             self._emit(beat, "fwd-on", port, group_id, "交换机",
-                       f"端口 {port} 恢复 {group_id} 转发")
+           f"端口 {port} 恢复 {group_id} 转发")
 
     def _apply_leave(self, beat: int, decoder_id: str, group_id: str,
                      leave_requests: dict[str, set[str]]) -> None:
@@ -342,62 +381,190 @@ class Engine:
                        f"端口 {port} 的 {group_id} 当前未在转发，退组不触发查询")
 
     # ------------------------------------------------------------------
+    # 兼容视图：把压缩区间按需展开成逐包列表（字段与原引擎一致）
+    # ------------------------------------------------------------------
+
+    @property
+    def packets(self) -> list[Packet]:
+        """当前一轮全部逐包记录的只读展开（等价于旧的 packets 列表）。"""
+        with self.lock:
+            return [
+                Packet(pk["beat"], pk["port"], pk["group"], pk["dst"])
+                for pk in self._packets_locked(1, self.beat)
+            ]
+
+    # ------------------------------------------------------------------
     # 快照（给网页渲染）
     # ------------------------------------------------------------------
 
     def snapshot(self) -> dict:
+        """网页 / 日常操作用快照：探测记录只取最近 PACKET_SNAPSHOT_BEATS 拍。
+
+        网页的实收矩阵只显示最近 20 拍，更早的断流排查走 `/api/packets` 区间查询，
+        避免上千拍后每次推进都回传全部历史。
+        """
         with self.lock:
-            group_ids = [g["id"] for g in GROUPS]
-            # 转发矩阵
-            matrix = {}
-            for p in PORTS:
-                matrix[p["id"]] = {}
-                for g in group_ids:
-                    state = self.fwd.get((p["id"], g), "off")
-                    st = self.pending.get((p["id"], g))
-                    matrix[p["id"]][g] = {
-                        "state": state,
-                        "deadline": st.deadline if st else None,
-                    }
-            # 每端口每组的成员解码器
-            membership = {p["id"]: {g: [] for g in group_ids} for p in PORTS}
-            for d in DECODERS:
-                for g in group_ids:
-                    if g in self.subs[d["id"]]:
-                        membership[d["port"]][g].append(d["id"])
-            # 最近的包（默认展示全部，前端可折叠）
-            packets = [
-                {"beat": pk.beat, "port": pk.port, "group": pk.group, "dst": pk.dst}
-                for pk in self.packets
-            ]
-            events = [
-                {"beat": e.beat, "kind": e.kind, "port": e.port,
-                 "group": e.group, "actor": e.actor, "text": e.text}
-                for e in self.events
-            ]
-            queries = [
-                {"beat": q.beat, "port": q.port,
-                 "scope": q.scope if q.scope != ALL_GROUPS else "ALL",
-                 "reason": q.reason, "deadline": q.deadline}
-                for bq in self.queries_by_beat.values() for q in bq
-            ]
+            return self._snapshot_locked(
+                packet_from=max(1, self.beat - PACKET_SNAPSHOT_BEATS + 1),
+                packet_to=self.beat,
+            )
+
+    def _snapshot_locked(self, packet_from: Optional[int] = None,
+                         packet_to: Optional[int] = None) -> dict:
+        group_ids = [g["id"] for g in GROUPS]
+        # 转发矩阵
+        matrix = {}
+        for p in PORTS:
+            matrix[p["id"]] = {}
+            for g in group_ids:
+                state = self.fwd.get((p["id"], g), "off")
+                st = self.pending.get((p["id"], g))
+                matrix[p["id"]][g] = {
+                    "state": state,
+                    "deadline": st.deadline if st else None,
+                }
+        # 每端口每组的成员解码器
+        membership = {p["id"]: {g: [] for g in group_ids} for p in PORTS}
+        for d in DECODERS:
+            for g in group_ids:
+                if g in self.subs[d["id"]]:
+                    membership[d["port"]][g].append(d["id"])
+        packets = self._packets_locked(packet_from, packet_to)
+        events = [
+            {"beat": e.beat, "kind": e.kind, "port": e.port,
+             "group": e.group, "actor": e.actor, "text": e.text}
+            for e in self.events
+        ]
+        queries = [
+            {"beat": q.beat, "port": q.port,
+             "scope": q.scope if q.scope != ALL_GROUPS else "ALL",
+             "reason": q.reason, "deadline": q.deadline}
+            for bq in self.queries_by_beat.values() for q in bq
+        ]
+        return {
+            "beat": self.beat,
+            "round": self.last_reset,
+            "groups": GROUPS,
+            "ports": PORTS,
+            "decoders": [
+                {"id": d["id"], "port": d["port"],
+                 "subs": sorted(self.subs[d["id"]])}
+                for d in DECODERS
+            ],
+            "matrix": matrix,
+            "membership": membership,
+            "packets": packets,
+            "packet_beats": {
+                "from": packet_from,
+                "to": packet_to,
+                "snapshot_limit": PACKET_SNAPSHOT_BEATS,
+            },
+            "events": events,
+            "queries": queries,
+            "queued_ops": list(self.op_queue),
+            "window_beats": LEAVE_WINDOW_BEATS,
+        }
+
+    def packets_range(self, port: str, group: str,
+                      beat_from: Optional[int], beat_to: Optional[int] = None,
+                      round_no: Optional[int] = None) -> dict:
+        """按拍区间返回实收探测记录，供网页排查断流。
+
+        记录以引擎每拍实际生成的探测包为准（由压缩区间展开）。整段读取在一次
+        加锁内完成，因此网页同时继续推进或复位时，返回的拍号、转发状态与探测
+        记录都取自同一轮的同一拍。
+
+        区间内每个拍分三类：`received` 收到探测包、`lost` 已推进但没收到、
+        `undecided` 还没推进到（> 当前拍，尚无结果）；三者互不重叠，
+        合起来正好覆盖 [from, to]。
+        """
+        with self.lock:
+            if port not in {p["id"] for p in PORTS}:
+                raise ValueError(f"未知端口 {port}")
+            if group not in {g["id"] for g in GROUPS}:
+                raise ValueError(f"未知组播组 {group}")
+            if round_no is not None and round_no != self.last_reset:
+                raise ValueError(
+                    f"期望第 {round_no} 轮，当前已是第 {self.last_reset} 轮（已复位），"
+                    f"请改用新一轮的拍号区间查询")
+            lo = 1 if beat_from is None else max(1, beat_from)
+            hi = self.beat if beat_to is None else beat_to
+            # “尚未推进”的拍只到当前拍之后的一小段（页面默认止拍=当前拍），
+            # 因此这里给未推进列表封顶，避免查询一个超大止拍时回传巨量拍号。
+            if hi < lo:
+                raise ValueError(f"结束拍 {beat_to} 不能小于起始拍 {lo}")
+            hi = min(hi, max(lo, self.beat) + PENDING_FUTURE_BEATS)
+            st = self.pending.get((port, group))
+            received: list[int] = []
+            for a, b in self._runs_closed(self.runs.get((port, group), [])):
+                a2, b2 = max(a, lo), min(b, hi)
+                if a2 <= b2:
+                    received.extend(range(a2, b2 + 1))
+            received.sort()
+            advanced_end = min(hi, self.beat)
+            got = set(received)
+            lost = [b for b in range(lo, advanced_end + 1) if b not in got]
+            undecided = list(range(max(lo, self.beat + 1), hi + 1))
             return {
                 "beat": self.beat,
-                "groups": GROUPS,
-                "ports": PORTS,
-                "decoders": [
-                    {"id": d["id"], "port": d["port"],
-                     "subs": sorted(self.subs[d["id"]])}
-                    for d in DECODERS
-                ],
-                "matrix": matrix,
-                "membership": membership,
-                "packets": packets,
-                "events": events,
-                "queries": queries,
-                "queued_ops": list(self.op_queue),
-                "window_beats": LEAVE_WINDOW_BEATS,
+                "round": self.last_reset,
+                "port": port,
+                "group": group,
+                "addr": next(g["addr"] for g in GROUPS if g["id"] == group),
+                "from": lo,
+                "to": hi,
+                "received": received,
+                "lost": lost,
+                "undecided": undecided,
+                # 与前面的拍号、探测记录同处一次加锁读取，保证同一轮同一拍。
+                "matrix_state": {
+                    "state": self.fwd.get((port, group), "off"),
+                    "deadline": st.deadline if st else None,
+                },
+                "packet_beats": {
+                    "from": max(1, self.beat - PACKET_SNAPSHOT_BEATS + 1),
+                    "to": self.beat,
+                    "snapshot_limit": PACKET_SNAPSHOT_BEATS,
+                },
             }
+
+    def _packets_locked(self, packet_from: Optional[int],
+                        packet_to: Optional[int]) -> list[dict]:
+        """把压缩区间展开成与原逐包接口完全一致的顺序。
+
+        原接口按“拍优先，然后组、最后端口”的顺序追加探测包，这里保持一致，
+        避免下游依赖数组顺序的代码受影响。
+        """
+        if packet_from is None:
+            packet_from = 1
+        if packet_to is None:
+            packet_to = self.beat
+        out: list[dict] = []
+        groups = [(g["id"], g["addr"]) for g in GROUPS]
+        closed = {k: self._runs_closed(v) for k, v in self.runs.items()}
+        for b in range(packet_from, packet_to + 1):
+            for gid, addr in groups:
+                for p in PORTS:
+                    if any(a <= b <= e for a, e in closed.get((p["id"], gid), [])):
+                        out.append({"beat": b, "port": p["id"],
+                                    "group": gid, "dst": addr})
+        return out
+
+    def _runs_closed(self, runs: list[PacketRun]) -> list[tuple[int, int]]:
+        """把区间记录转成闭区间；未封口的段止于当前拍，且不超出当前拍。"""
+        closed = []
+        for r in runs:
+            start = r.start
+            end = self.beat if r.end is None else r.end
+            end = min(end, self.beat)
+            if end >= start:
+                closed.append((start, end))
+        return closed
+
+    def _forwarding_at(self, key: tuple[str, str], beat: int) -> bool:
+        if beat > self.beat:
+            return False
+        return any(a <= beat <= b for a, b in self._runs_closed(self.runs.get(key, [])))
 
     # ------------------------------------------------------------------
     # 小工具

@@ -2,13 +2,13 @@
 
 运行：PYTHONPATH=<项目根> python3 tests/test_engine.py
 """
-
 import sys
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
-from app.engine import ALL_GROUPS, Engine, GROUPS, LEAVE_WINDOW_BEATS  # noqa: E402
+from app.engine import (ALL_GROUPS, Engine, GROUPS, LEAVE_WINDOW_BEATS,  # noqa: E402
+                        PORTS)
 
 FAILURES = []
 
@@ -226,6 +226,94 @@ eng.leave("D3", "G2")  # 重复退组
 eng.tick()
 check("重复入组/退组被忽略并有 info 事件，引擎不崩",
       sum(1 for e in eng.events if e.beat == 2 and e.kind == "info") >= 2)
+
+# ---------------------------------------------------------------------------
+# 8. 压缩记录：量只随各路收包状态变化增长，与总拍数无关
+# ---------------------------------------------------------------------------
+eng = Engine()
+for _ in range(1000):
+    eng.tick()
+record_count = sum(len(runs) for runs in eng.runs.values())
+check("转发 1000 拍后压缩记录仍为每路 1 段（4 路 × 1 = 4）",
+      record_count == 4, detail=f"runs={eng.runs}")
+check("1000 拍逐包展开仍按原顺序（4 包/拍，拍号升序）",
+      len(eng.packets) == 4000
+      and eng.packets[0].beat == 1 and eng.packets[-1].beat == 1000
+      and [pk.beat for pk in eng.packets[:4]] == [1, 1, 1, 1]
+      and [(pk.port, pk.group) for pk in eng.packets[:4]]
+      == [("P1", "G1"), ("P1", "G2"), ("P2", "G2"), ("P2", "G3")])
+
+# 与原引擎逐拍朴素生成的顺序完全一致（拍优先 → 组 → 端口）
+naive = []
+for b in range(1, 6):
+    for g in GROUPS:
+        for p in PORTS:
+            if eng._forwarding_at((p["id"], g["id"]), b):
+                naive.append((b, p["id"], g["id"]))
+check("逐包展开顺序与原引擎的朴素顺序一致",
+      [(pk.beat, pk.port, pk.group) for pk in eng.packets
+       if pk.beat <= 5] == naive)
+r = eng.packets_range("P1", "G2", 1, 1000)
+check("区间查询未推进拍为空（全部 1000 拍都收到）",
+      r["received"] == list(range(1, 1001))
+      and r["lost"] == [] and r["undecided"] == [])
+
+# 默认快照只回传最近 20 拍
+snap = eng.snapshot()
+check("首页/日常操作快照只回传最近 20 拍探测记录",
+      snap["packet_beats"]["from"] == 981 and snap["packet_beats"]["to"] == 1000
+      and len(snap["packets"]) == 80,
+      detail=str(snap["packet_beats"]))
+check("区间超出当前拍的部分标为尚未推进",
+      eng.packets_range("P1", "G2", 995, 1010)["undecided"] == [1001, 1002, 1003,
+                                                                1004, 1005, 1006,
+                                                                1007, 1008, 1009, 1010])
+
+# ---------------------------------------------------------------------------
+# 9. 停发 / 恢复不改写早先的收包结果；区间能定位断流拍
+# ---------------------------------------------------------------------------
+eng = Engine()
+for _ in range(100):
+    eng.tick()
+before = eng.packets_range("P1", "G2", 1, 100)
+check("停发前 P1/G2 第 1～100 拍全部收到",
+      before["received"] == list(range(1, 101)) and before["lost"] == [])
+eng.leave("D1", "G2")   # P1/G2 只有 D1 -> 第 101 拍起查询，第 103 拍停发
+for _ in range(3):
+    eng.tick()
+mid = eng.packets_range("P1", "G2", 1, 103)
+check("停发只影响停发之后的拍，早先收包结果不变",
+      mid["received"] == list(range(1, 103)) and mid["lost"] == [103])
+r_stopped = eng.packets_range("P1", "G2", 1, 110)
+check("停发后区间标出未收到的拍（第 103 拍停发；104 拍以后尚未推进）",
+      r_stopped["received"] == list(range(1, 103))
+      and r_stopped["lost"] == [103]
+      and r_stopped["undecided"] == list(range(104, 111)),
+      detail=f"recv_tail={r_stopped['received'][-3:]} lost={r_stopped['lost']}")
+eng.join("D1", "G2")
+eng.tick()
+eng.tick()
+after = eng.packets_range("P1", "G2", 1, 105)
+check("停发后重新入组，历史停发拍保留、恢复后重新收到",
+      after["lost"] == [103]
+      and after["received"] == list(range(1, 103)) + [104, 105],
+      detail=f"lost={after['lost']} recv_tail={after['received'][-3:]}")
+
+# ---------------------------------------------------------------------------
+# 10. 复位只保留新一轮
+# ---------------------------------------------------------------------------
+e2 = Engine()
+for _ in range(30):
+    e2.tick()
+e2.leave("D1", "G2")
+e2.tick()
+e2.reset()
+check("复位后压缩记录清空", e2.runs == {} and e2.beat == 0)
+e2.tick()
+rr = e2.packets_range("P1", "G2", 1, 30)
+check("复位后只查新一轮（旧轮次拍号不再有记录）",
+      rr["received"] == [1] and rr["undecided"] == list(range(2, 31)),
+      detail=f"recv={rr['received']} undecided={len(rr['undecided'])}")
 
 # ---------------------------------------------------------------------------
 # 汇总

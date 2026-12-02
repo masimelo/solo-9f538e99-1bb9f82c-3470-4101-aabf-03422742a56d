@@ -68,6 +68,11 @@
   .queued { font-size:12px; color:var(--amber); }
   code { background:var(--panel2); padding:1px 6px; border-radius:6px; }
   .pkt-wrap { max-height:420px; overflow:auto; }
+  .range-result { margin-top:10px; font-size:13px; }
+  .range-result .run { font-variant-numeric:tabular-nums; }
+  .beat-received { color:var(--green); font-weight:700; }
+  .beat-lost { color:var(--red); font-weight:700; }
+  .beat-undecided { color:var(--muted); }
 </style>
 </head>
 <body>
@@ -115,12 +120,29 @@
   </section>
 
   <section class="card">
-    <h2>各端口实收本地 UDP 探测包（● = 本拍收到）</h2>
+    <h2>各端口实收本地 UDP 探测包（● = 本拍收到，默认最近 20 拍）</h2>
     <div class="toolbar" style="margin-bottom:10px">
-      <label class="muted"><input type="checkbox" id="show-all-pkts" onchange="render()"> 显示全部拍</label>
-      <span class="muted">每路流每拍最多一个探测包；停发后对应格变空。</span>
+      <span class="muted">每路流每拍最多一个探测包；停发后对应格变空。更早的断流排查用下方区间查询。</span>
     </div>
     <div class="pkt-wrap"><table id="packets"><thead></thead><tbody></tbody></table></div>
+    <div class="muted" style="font-size:12px;margin-top:8px" id="packet-window"></div>
+  </section>
+
+  <section class="card">
+    <h2>断流排查：按拍区间查看收包记录</h2>
+    <div class="toolbar">
+      <select id="range-port">
+        {% for p in ports %}<option value="{{ p.id }}">{{ p.id }} · {{ p.name }}</option>{% endfor %}
+      </select>
+      <select id="range-group">
+        {% for g in groups %}<option value="{{ g.id }}">{{ g.id }} · {{ g.name }}</option>{% endfor %}
+      </select>
+      <label class="muted">起拍 <input type="number" id="range-from" min="1" placeholder="1" style="width:90px"></label>
+      <label class="muted">止拍 <input type="number" id="range-to" min="1" placeholder="当前拍" style="width:90px"></label>
+      <button onclick="loadRange()">查看区间</button>
+      <span class="muted" style="font-size:12px">起止拍留空则自动取 1 ～ 当前拍。</span>
+    </div>
+    <div class="range-result" id="range-result"></div>
   </section>
 
   <section class="card">
@@ -144,6 +166,9 @@ async function act(path, body) {
   if (!data.ok) { alert(data.error); return; }
   snap = data.snap;
   render();
+  // 复位后丢弃上一轮的区间结果；其它操作后刷新区间，保持与新快照一致。
+  if (path === 'reset') { clearRange(); }
+  else if (rangeState) { loadRange(); }
 }
 
 function render() {
@@ -180,6 +205,8 @@ function renderDecoders() {
 
 function renderQueryPanel() {
   const el = document.getElementById('queries-panel');
+  const prev = {};
+  for (const p of snap.ports) prev[p.id] = document.getElementById('scope-' + p.id)?.value;
   el.innerHTML = '';
   for (const p of snap.ports) {
     const opts = GROUP_IDS.map(g => `<option value="${g}">单组：${g}</option>`).join('')
@@ -195,6 +222,8 @@ function renderQueryPanel() {
       </div>
       <div class="muted" style="font-size:12px">若该拍已有退组触发的查询，本操作会被合并/抑制，配额不重复占用。</div>`;
     el.appendChild(box);
+    const sel = document.getElementById('scope-' + p.id);
+    if (prev[p.id] && [...sel.options].some(o => o.value === prev[p.id])) sel.value = prev[p.id];
   }
 }
 
@@ -233,15 +262,20 @@ function renderPackets() {
   for (const p of snap.ports) for (const g of GROUP_IDS) cols.push({p:p.id, g});
   t.querySelector('thead').innerHTML = '<tr><th>拍</th>'
     + cols.map(c => `<th>${c.p}-${c.g}</th>`).join('') + '</tr>';
+  // 服务端只回传最近 20 拍的逐包记录，这里只画这些拍，不再本地补齐历史。
+  const beats = [];
+  for (let b = snap.packet_beats.to; b >= snap.packet_beats.from && b >= 1; b--) beats.push(b);
   const got = new Set(snap.packets.map(pk => pk.beat + '|' + pk.port + '|' + pk.group));
-  let beats = [];
-  for (let b = snap.beat; b >= 1; b--) beats.push(b);
-  if (!document.getElementById('show-all-pkts').checked) beats = beats.slice(0, 20);
   const tb = t.querySelector('tbody');
-  if (!beats.length) { tb.innerHTML = '<tr><td colspan="7" class="muted">尚未推进，点击「推进一拍」开始收包</td></tr>'; return; }
-  tb.innerHTML = beats.map(b => '<tr><td>' + b + '</td>'
-    + cols.map(c => `<td><span class="dot ${got.has(b+'|'+c.p+'|'+c.g) ? '' : 'no'}"></span></td>`).join('')
-    + '</tr>').join('');
+  const win = document.getElementById('packet-window');
+  win.textContent = snap.beat >= 1
+    ? `显示第 ${snap.packet_beats.from}～${snap.packet_beats.to} 拍（最近 ${snap.packet_beats.snapshot_limit} 拍）；共 ${snap.beat} 拍，更早的数据用上方区间查询。`
+    : '';
+  if (!beats.length) { tb.innerHTML = `<tr><td colspan="${cols.length + 1}" class="muted">尚未推进，点击「推进一拍」开始收包</td></tr>`; return; }
+  tb.innerHTML = beats.map(b =>
+    '<tr><td>' + b + '</td>' + cols.map(c =>
+      `<td><span class="dot ${got.has(b+'|'+c.p+'|'+c.g) ? '' : 'no'}"></span></td>`).join('') + '</tr>'
+  ).join('');
 }
 
 function renderLog() {
@@ -255,6 +289,69 @@ function renderLog() {
       <span><strong>${e.actor}</strong>${where ? ' <span class="muted">['+where+']</span>' : ''}：${e.text}</span>
     </div>`;
   }).join('');
+}
+
+let rangeState = null;  // 最近一次查询的 {port, group, from, to, round}
+
+async function loadRange() {
+  const port = document.getElementById('range-port').value;
+  const group = document.getElementById('range-group').value;
+  const fromRaw = document.getElementById('range-from').value.trim();
+  const toRaw = document.getElementById('range-to').value.trim();
+  const from = fromRaw === '' ? 1 : parseInt(fromRaw, 10);
+  const to = toRaw === '' ? Math.max(snap.beat, 1) : parseInt(toRaw, 10);
+  if (!Number.isInteger(from) || from < 1) { alert('起拍必须是 ≥ 1 的整数'); return; }
+  if (!Number.isInteger(to) || to < 1) { alert('止拍必须是 ≥ 1 的整数'); return; }
+  if (to < from) { alert('止拍不能小于起拍'); return; }
+  const qs = new URLSearchParams({port, group, from, to, round: snap.round});
+  const resp = await fetch('/api/packets?' + qs.toString());
+  const data = await resp.json();
+  if (!data.ok) { alert(data.error || '查询失败'); return; }
+  if (data.round !== snap.round) {
+    // 查询发出后页面已复位到新一轮：丢弃上一轮的回包，避免混淆。
+    alert('查询期间场景已复位，已丢弃上一轮的区间结果，请重新查询。');
+    clearRange();
+    return;
+  }
+  rangeState = {port, group, from, to, round: snap.round};
+  renderRange(data);
+}
+
+function clearRange() {
+  rangeState = null;
+  document.getElementById('range-result').innerHTML = '';
+}
+
+function renderRange(d) {
+  const el = document.getElementById('range-result');
+  // 同一轮内：这些记录与拍号、转发状态都来自同一个服务端快照。
+  const runs = [];
+  const addRun = (kind, beats) => {
+    for (const b of beats) {
+      const last = runs[runs.length - 1];
+      if (last && last.kind === kind && last.end === b - 1) last.end = b;
+      else runs.push({kind, start:b, end:b});
+    }
+  };
+  addRun('received', d.received);
+  addRun('lost', d.lost);
+  addRun('undecided', d.undecided);
+  runs.sort((a, b) => a.start - b.start);
+  const stateText = d.matrix_state.state === 'on' ? '转发中'
+    : d.matrix_state.state === 'pending' ? `等待应答（截止第 ${d.matrix_state.deadline} 拍）` : '已停发';
+  const runText = runs.length
+    ? runs.map(r => `<span class="beat-${r.kind}">${r.start === r.end ? '第 ' + r.start : '第 ' + r.start + '～' + r.end} 拍：${
+        r.kind === 'received' ? '收到' : r.kind === 'lost' ? '未收到' : '尚未推进'}</span>`).join('；')
+    : '区间为空';
+  el.innerHTML = `<div><strong>${d.port} / ${d.group}</strong>
+      <span class="muted">（${d.addr}）</span>　查询区间第 ${d.from}～${d.to} 拍
+      <span class="muted">（查询时已推进到第 ${d.beat} 拍，该路状态
+      <span class="badge b-${d.matrix_state.state}">${stateText}</span>）</span></div>
+    <div class="run" style="margin-top:6px">${runText}</div>
+    <div class="muted" style="font-size:12px;margin-top:6px">
+      收到 ${d.received.length} 拍，未收到 ${d.lost.length} 拍，尚未推进 ${d.undecided.length} 拍。
+      记录以引擎每拍实际生成的探测包为准；停发/恢复不改写早先的收包结果。
+    </div>`;
 }
 
 render();
